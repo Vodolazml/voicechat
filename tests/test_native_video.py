@@ -171,7 +171,7 @@ def test_new_and_old_apps_see_each_other(qapp, monkeypatch):
             share = NativeScreenShare(1, PRESETS_BY_KEY["720p30"], audio=False)  # no sound capture on Linux
             share._rect = (0, 0, 1280, 720)
             session.start_screen(share)
-        assert wait(lambda: (hub.received(9) or {}).get("fps", 0) > 5, 20), "no picture from the old app"
+        assert wait(lambda: (hub.received(9) or {}).get("received_fps", 0) > 5, 20), "no picture from the old app"
         assert (hub.received(9)["width"], hub.received(9)["height"]) == (1280, 720)
         assert any(9 in s for s in streams)
         if share is not None:

@@ -919,6 +919,44 @@ def i420_frame(width: int, height: int, data) -> QVideoFrame:
     return frame
 
 
+class _OnScreen:
+    """New pictures handed to the window, as they can appear on screen: two within `MERGE` of each other share
+    one screen refresh, so only the later one counts. Gives the real on-screen rate and the pauses between
+    pictures (2026-11-29: "the counter says 50-60, but it is 15 and freezes": it counted arrivals)."""
+
+    MERGE = 0.008
+
+    def __init__(self) -> None:
+        self.rate = _Rate()
+        self.seq = 0
+        self.last = 0.0
+        self.recent_gaps: list[tuple[float, float]] = []  # (when, gap) over the last second
+        self.minute = {"shown": 0, "max_gap": 0.0, "freezes": 0}
+
+    def tick(self) -> None:
+        now = time.perf_counter()
+        if self.last and now - self.last < self.MERGE:
+            self.last = now  # replaces the one before on screen
+            return
+        if self.last:
+            gap = now - self.last
+            self.recent_gaps.append((now, gap))
+            self.minute["max_gap"] = max(self.minute["max_gap"], gap)
+            if gap > 0.1:
+                self.minute["freezes"] += 1
+        self.last = now
+        self.minute["shown"] += 1
+        self.rate.tick()
+
+    def max_gap(self) -> float:
+        now = time.perf_counter()
+        self.recent_gaps = [(t, g) for t, g in self.recent_gaps if now - t <= 1.0]
+        gaps = [g for _, g in self.recent_gaps]
+        if self.last:
+            gaps.append(now - self.last)  # a picture that has not changed for a while counts too
+        return max(gaps, default=0.0)
+
+
 class VideoHub(QObject):
     """Latest frame per streamer (a QVideoFrame the graphics card draws), delivered to the UI thread."""
 
@@ -928,7 +966,10 @@ class VideoHub(QObject):
         super().__init__()
         self._lock = threading.Lock()
         self._frames: dict[int, QVideoFrame] = {}
-        self._rates: dict[int, _Rate] = {}
+        self._seq: dict[int, int] = {}  # numbers each picture, so a window shows (and counts) it once
+        self._rates: dict[int, _Rate] = {}  # pictures received
+        self._screen: dict[int, _OnScreen] = {}  # pictures handed to a window
+        self._minute_received: dict[int, int] = {}
         self._blocks: dict[int, str] = {}  # picture source -> the engine's memory block it uses now
         self.frame.connect(self._noop)
 
@@ -962,8 +1003,33 @@ class VideoHub(QObject):
             frame = i420_frame(video_frame.width, video_frame.height, video_frame.data)
         with self._lock:
             self._frames[user_id] = frame
+            self._seq[user_id] = self._seq.get(user_id, 0) + 1
             self._rates.setdefault(user_id, _Rate()).tick()
+            self._minute_received[user_id] = self._minute_received.get(user_id, 0) + 1
         self.frame.emit(user_id)
+
+    def latest_numbered(self, user_id: int) -> tuple[int, QVideoFrame | None]:
+        with self._lock:
+            return self._seq.get(user_id, 0), self._frames.get(user_id)
+
+    def shown(self, user_id: int, seq: int) -> None:
+        """A window took picture `seq`: counted once, however many windows show it."""
+        with self._lock:
+            screen = self._screen.setdefault(user_id, _OnScreen())
+            if seq > screen.seq:
+                screen.seq = seq
+                screen.tick()
+
+    def minute_report(self, user_id: int) -> dict | None:
+        """Received and on-screen pictures since the last call, and the longest pause between them."""
+        with self._lock:
+            screen = self._screen.get(user_id)
+            received = self._minute_received.pop(user_id, 0)
+            if screen is None:
+                return None
+            report = {"received": received, **screen.minute}
+            screen.minute = {"shown": 0, "max_gap": 0.0, "freezes": 0}
+            return report
 
     def received(self, user_id: int) -> dict | None:
         """Real size and frames per second of what we receive and decode from this person."""
@@ -972,7 +1038,10 @@ class VideoHub(QObject):
             rate = self._rates.get(user_id)
             if frame is None or rate is None:
                 return None
-            return {"width": frame.width(), "height": frame.height(), "fps": rate.value()}
+            screen = self._screen.get(user_id)
+            return {"width": frame.width(), "height": frame.height(),
+                    "fps": screen.rate.value() if screen else 0.0, "received_fps": rate.value(),
+                    "max_gap_ms": screen.max_gap() * 1000 if screen else 0.0}
 
     def push_image(self, user_id: int, image: QImage) -> None:
         """Local preview of our own screen share or camera (any thread)."""
@@ -989,6 +1058,8 @@ class VideoHub(QObject):
         with self._lock:
             self._frames.pop(user_id, None)
             self._rates.pop(user_id, None)
+            self._screen.pop(user_id, None)
+            self._minute_received.pop(user_id, None)
         self.frame.emit(user_id)
 
 
@@ -1015,6 +1086,7 @@ class VideoFeed(QObject):
         self._user_id = 0
         self._sink: QVideoSink | None = None
         self._has = False
+        self._seq = -1
         video_hub().frame.connect(self._on_frame)
 
     def _get_user_id(self) -> int:
@@ -1023,6 +1095,7 @@ class VideoFeed(QObject):
     def _set_user_id(self, value: int) -> None:
         if value != self._user_id:
             self._user_id = value
+            self._seq = -1
             self.userIdChanged.emit()
             self._show()
 
@@ -1032,6 +1105,7 @@ class VideoFeed(QObject):
     def _set_sink(self, sink) -> None:
         if sink is not self._sink:
             self._sink = sink
+            self._seq = -1
             self.videoSinkChanged.emit()
             self._show()
 
@@ -1044,9 +1118,14 @@ class VideoFeed(QObject):
             self._show()
 
     def _show(self) -> None:
-        frame = video_hub().latest(self._user_id) if self._user_id else None
-        if self._sink is not None:
+        hub = video_hub()
+        seq, frame = hub.latest_numbered(self._user_id) if self._user_id else (0, None)
+        # A burst of pictures queues several signals; the first already shows the newest picture.
+        if self._sink is not None and (frame is None or seq != self._seq):
+            self._seq = seq if frame is not None else -1
             self._sink.setVideoFrame(frame if frame is not None else QVideoFrame())
+            if frame is not None and seq:
+                hub.shown(self._user_id, seq)
         has = frame is not None
         if has != self._has:
             self._has = has

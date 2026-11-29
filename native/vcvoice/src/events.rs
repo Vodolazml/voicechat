@@ -72,7 +72,8 @@ impl log::Log for StderrLogger {
         let target = metadata.target();
         if target.starts_with("vcvoice") {
             metadata.level() <= log::Level::Info
-        } else if target.starts_with("livekit") && !target.contains("webrtc") {
+        } else if (target.starts_with("livekit") && !target.contains("webrtc")) || target.contains("video_stream") {
+            // video_stream: the library's "queue overflow; dropped N frames" warnings.
             metadata.level() <= log::Level::Warn
         } else {
             metadata.level() <= log::Level::Error

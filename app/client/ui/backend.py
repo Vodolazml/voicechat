@@ -496,6 +496,7 @@ class Backend(QObject):
         self._members_raw: list[dict] = []
         self._wake_until: dict[int, float] = {}    # user id -> when they can be woken again
         self._video_info: dict[int, tuple[str, str]] = {}
+        self._video_logged: dict[int, float] = {}  # when the minute line about a watched share was last written
         QTimer.singleShot(0, self._startup)
 
     # =========================================================================================
@@ -2422,7 +2423,20 @@ class Backend(QObject):
         for uid in self._watching:
             received = video_hub().received(uid)
             if received:
-                info[uid] = (f"{received['width']}×{received['height']} · {received['fps']:.0f} к/с", "")
+                # On screen, not merely received: arrivals in bursts showed "60" while 15 reached the screen.
+                detail = f"пришло {received['received_fps']:.0f} к/с"
+                if received["max_gap_ms"] >= 50:
+                    detail += f" · пауза {received['max_gap_ms']:.0f} мс"
+                info[uid] = (f"{received['width']}×{received['height']} · {received['fps']:.0f} к/с", detail)
+            now = time.monotonic()
+            if now - self._video_logged.get(uid, now) >= 60:
+                report = video_hub().minute_report(uid)
+                if report:
+                    logger.info("Watching %s: %d pictures received, %d on screen in 60 s; longest pause %.0f ms, "
+                                "%d pauses over 100 ms", uid, report["received"], report["shown"],
+                                report["max_gap"] * 1000, report["freezes"])
+                self._video_logged[uid] = now
+            self._video_logged.setdefault(uid, now)
         if info != self._video_info:
             self._video_info = info
             for uid in set(info) | {row["id"] for row in self.stage.rows if row.get("videoInfo")}:

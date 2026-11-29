@@ -82,3 +82,37 @@ def test_local_preview_image_is_shown_too():
     hub.push_image(90, image)
     assert feed.hasFrame and sink.videoFrame().size().width() == 200
     hub.drop(90)
+
+
+def test_a_burst_counts_once_on_screen_but_fully_as_received():
+    # Pictures from the engine's thread queue one signal each; the window takes only the newest. The counter
+    # showed "60" while 15 new pictures reached the screen (2026-11-29).
+    hub = screen.video_hub()
+    sink = QVideoSink()
+    feed = screen.VideoFeed()
+    feed.videoSink = sink
+    feed.userId = 55
+    hub.blockSignals(True)
+    for _ in range(4):
+        hub.push(55, _I420(64, 36))
+    hub.blockSignals(False)
+    for _ in range(4):
+        hub.frame.emit(55)  # the four queued signals arriving together
+    got = hub.received(55)
+    assert got["received_fps"] == 4
+    assert got["fps"] == 1
+    report = hub.minute_report(55)
+    assert report["received"] == 4 and report["shown"] == 1
+    hub.drop(55)
+
+
+def test_on_screen_merges_pictures_within_one_refresh_and_measures_pauses(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(screen.time, "perf_counter", lambda: clock[0])
+    s = screen._OnScreen()
+    for step in (0.0, 0.016, 0.002, 0.003, 0.150, 0.017):
+        clock[0] += step
+        s.tick()
+    assert s.minute["shown"] == 4  # the 2 ms and 3 ms ones replaced the picture before them
+    assert s.minute["freezes"] == 1
+    assert abs(s.minute["max_gap"] - 0.150) < 1e-9

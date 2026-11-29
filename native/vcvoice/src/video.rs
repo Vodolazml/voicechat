@@ -31,7 +31,7 @@ use livekit::webrtc::prelude::{RtcVideoSource, VideoResolution};
 use livekit::webrtc::stats::RtcStats;
 use livekit::webrtc::video_frame::{I420Buffer, VideoBuffer, VideoFrame, VideoRotation};
 use livekit::webrtc::video_source::native::NativeVideoSource;
-use livekit::webrtc::video_stream::native::NativeVideoStream;
+use livekit::webrtc::video_stream::native::{NativeVideoStream, NativeVideoStreamOptions};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -49,6 +49,11 @@ pub const CAMERA_KEY_OFFSET: i64 = 1_000_000_000;
 /// The window repaints a stream at most this often; more decoded pictures are dropped uncopied.
 /// It was 30 until 0.6.6: a 55-60 fps share then reached the screen as an uneven 18-20 fps (2026-11-29).
 const SHOW_FPS: f64 = 60.0;
+/// Decoded pictures waiting for us. The library's default of 1 lost every picture that came while we copied
+/// the one before, unseen by our counters: 0.6.8 got 34 of the sharer's 60 fps (2026-11-29).
+const RECEIVE_QUEUE: usize = 8;
+/// Pictures come in clumps; each is held until its own time (see `Playout`) plus this much.
+const PLAYOUT_MARGIN_US: i64 = 3_000;
 const PREVIEW_FPS: f64 = 30.0;
 
 // If the encoder cannot keep up, fewer frames are handed to it, so it encodes every frame it gets instead
@@ -416,12 +421,18 @@ impl State {
         let readers = self.readers.clone();
         let events = self.events.clone();
         tokio::spawn(async move {
-            let mut stream = NativeVideoStream::new(track.rtc_track());
+            let mut stream = NativeVideoStream::with_options(
+                track.rtc_track(),
+                NativeVideoStreamOptions { queue_size_frames: Some(RECEIVE_QUEUE) },
+            );
             let mut sink = FrameSink::new(key, events);
             let mut pacer = ShowPacer::new(SHOW_FPS);
+            let mut playout = Playout::new(PLAYOUT_MARGIN_US);
             let clock = Instant::now();
             let (started, mut logged) = (Instant::now(), Instant::now());
-            let (mut decoded, mut shown) = (0u64, 0u64);
+            let (mut decoded, mut shown, mut late) = (0u64, 0u64, 0u64);
+            let (mut copy_total, mut copy_max, mut copies) = (Duration::ZERO, Duration::ZERO, 0u32);
+            let webrtc_last: Arc<Mutex<Option<(u64, u32, u32, i64)>>> = Arc::new(Mutex::new(None));
             loop {
                 let frame = tokio::select! {
                     frame = stream.next() => frame,
@@ -435,22 +446,75 @@ impl State {
                 decoded += 1;
                 // By the picture's own time, not by when it got here: pictures arrive in clumps after the
                 // network and the decoder, and slots by arrival kept one of each clump (2026-11-29).
-                let at = if frame.timestamp_us > 0 { frame.timestamp_us } else { clock.elapsed().as_micros() as i64 };
+                let now_us = clock.elapsed().as_micros() as i64;
+                let at = if frame.timestamp_us > 0 { frame.timestamp_us } else { now_us };
                 if !pacer.take(at) {
                     continue; // dropped without a copy
                 }
+                let wait = playout.wait_us(at, now_us);
+                if wait > 0 {
+                    let held = tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_micros(wait as u64)) => true,
+                        _ = stop.notified() => false,
+                    };
+                    if !held {
+                        break;
+                    }
+                } else if wait < 0 {
+                    late += 1;
+                }
                 shown += 1;
+                let copy_started = Instant::now();
                 let picture = frame.buffer.to_i420();
                 let (w, h) = (picture.width(), picture.height());
                 let (sy, su, sv) = picture.strides();
                 let (y, u, v) = picture.data();
                 sink.write(w, h, y, sy, u, su, v, sv);
+                let copy = copy_started.elapsed();
+                copy_total += copy;
+                copy_max = copy_max.max(copy);
+                copies += 1;
                 if logged.elapsed() >= Duration::from_secs(60) {
                     logged = Instant::now();
                     log::info!(
-                        "Video from {key}: {w}x{h}, {decoded} frames decoded, {shown} shown in {:.0} s",
-                        started.elapsed().as_secs_f64()
+                        "Video from {key}: {w}x{h}, {decoded} frames decoded, {shown} shown ({late} late) in {:.0} s; \
+                         copy {:.1} ms avg, {:.1} ms max",
+                        started.elapsed().as_secs_f64(),
+                        copy_total.as_secs_f64() * 1000.0 / copies.max(1) as f64,
+                        copy_max.as_secs_f64() * 1000.0,
                     );
+                    (copy_total, copy_max, copies) = (Duration::ZERO, Duration::ZERO, 0);
+                    // What WebRTC itself got and decoded: against "decoded" above it shows pictures lost
+                    // before they reached us. Asked on the side, so a slow answer never holds pictures up.
+                    let (track, webrtc_last) = (track.clone(), webrtc_last.clone());
+                    tokio::spawn(async move {
+                        let Ok(Ok(stats)) = tokio::time::timeout(Duration::from_secs(5), track.get_stats()).await else {
+                            return;
+                        };
+                        let Some(i) = stats.into_iter().find_map(|s| match s {
+                            RtcStats::InboundRtp(i) if i.inbound.frames_decoded > 0 => Some(i),
+                            _ => None,
+                        }) else {
+                            return;
+                        };
+                        let now = (
+                            i.inbound.frames_received,
+                            i.inbound.frames_decoded,
+                            i.inbound.frames_dropped,
+                            i.received.packets_lost,
+                        );
+                        let (r0, d0, x0, l0) = webrtc_last.lock().replace(now).unwrap_or((0, 0, 0, 0));
+                        log::info!(
+                            "Video from {key} (WebRTC, since last line): {} received, {} decoded, {} dropped, \
+                             {} packets lost, jitter {:.0} ms, {} freezes in all",
+                            now.0.saturating_sub(r0),
+                            now.1.saturating_sub(d0),
+                            now.2.saturating_sub(x0),
+                            now.3 - l0,
+                            i.received.jitter * 1000.0,
+                            i.inbound.freeze_count,
+                        );
+                    });
                 }
             }
             {
@@ -1060,6 +1124,47 @@ impl ShowPacer {
     }
 }
 
+/// Holds each picture until its own timestamp (mapped to our clock) plus a margin, so clumps of pictures
+/// reach the window evenly spaced. The mapping follows the latest arrivals: it climbs quickly (a few ms per
+/// picture, so one stray late picture barely moves it) and sinks back slowly when pictures come earlier
+/// again, which keeps the added delay at about the size of the clumps.
+struct Playout {
+    margin_us: i64,
+    offset_us: Option<i64>,
+    last_at: i64,
+}
+
+impl Playout {
+    const RISE_US: i64 = 5_000;
+    const SINK_US: i64 = 100; // per picture: ~6 ms a second at 60 fps
+    const MAX_HOLD_US: i64 = 100_000;
+
+    fn new(margin_us: i64) -> Self {
+        Self { margin_us, offset_us: None, last_at: 0 }
+    }
+
+    /// How long to hold the picture with timestamp `at_us` that came at `now_us` (our clock); negative
+    /// when it came later than its slot (shown at once).
+    fn wait_us(&mut self, at_us: i64, now_us: i64) -> i64 {
+        let seen = now_us - at_us;
+        let jumped = (at_us - self.last_at).abs() > 2_000_000;
+        self.last_at = at_us;
+        let offset = match self.offset_us {
+            Some(o) if !jumped => {
+                if seen > o {
+                    seen.min(o + Self::RISE_US)
+                } else {
+                    seen.max(o - Self::SINK_US)
+                }
+            }
+            _ => seen,
+        };
+        self.offset_us = Some(offset);
+        let wait = at_us + offset + self.margin_us - now_us;
+        wait.min(Self::MAX_HOLD_US)
+    }
+}
+
 /// Frames are made but none leave, and WebRTC's estimate has collapsed (a layer that nobody watches is
 /// paused by the server instead, and then its target is 0).
 fn stalled(made: bool, sent: bool, target_bps: f64) -> bool {
@@ -1139,6 +1244,36 @@ mod tests {
         let times = (0..350).map(|i| 1_000_000 + i * 1_000_000 / 35); // 35 fps to a 30 fps limit
         let shown = shown_of(30.0, times);
         assert!((290..=310).contains(&shown), "{shown}");
+    }
+
+    #[test]
+    fn clumped_pictures_are_spread_out_evenly() {
+        // 60 fps, but the pictures arrive in clumps of three every 50 ms (plus some noise).
+        let mut playout = Playout::new(3_000);
+        let mut shows = Vec::new();
+        for i in 0..600i64 {
+            let at = 5_000_000 + i * 16_667;
+            let arrival = (i / 3) * 50_001 + 50_000 + (i * 7919 % 3000);
+            let wait = playout.wait_us(at, arrival);
+            shows.push(arrival + wait.max(0));
+        }
+        let gaps: Vec<i64> = shows.windows(2).skip(60).map(|w| w[1] - w[0]).collect();
+        let (min, max) = (*gaps.iter().min().unwrap(), *gaps.iter().max().unwrap());
+        assert!(min > 12_000 && max < 21_000, "gaps {min}..{max} us");
+        // And the hold stays short: no more than the delay plus a clump.
+        let holds: Vec<i64> = (0..600i64)
+            .map(|i| shows[i as usize] - ((i / 3) * 50_001 + 50_000 + (i * 7919 % 3000)))
+            .collect();
+        assert!(*holds.iter().max().unwrap() <= 100_000);
+    }
+
+    #[test]
+    fn a_late_picture_is_shown_at_once() {
+        let mut playout = Playout::new(3_000);
+        assert!(playout.wait_us(1_000_000, 0) > 0);
+        assert!(playout.wait_us(1_016_667, 16_667 + 200_000) < 0);
+        // A single stray late picture moves the timing only a little.
+        assert!(playout.wait_us(1_033_333, 33_333) > 0);
     }
 
     #[test]

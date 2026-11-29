@@ -432,6 +432,7 @@ impl State {
             let (started, mut logged) = (Instant::now(), Instant::now());
             let (mut decoded, mut shown, mut late) = (0u64, 0u64, 0u64);
             let (mut copy_total, mut copy_max, mut copies) = (Duration::ZERO, Duration::ZERO, 0u32);
+            let (mut over_total, mut over_max, mut holds) = (Duration::ZERO, Duration::ZERO, 0u32);
             let webrtc_last: Arc<Mutex<Option<(u64, u32, u32, i64)>>> = Arc::new(Mutex::new(None));
             loop {
                 let frame = tokio::select! {
@@ -453,13 +454,21 @@ impl State {
                 }
                 let wait = playout.wait_us(at, now_us);
                 if wait > 0 {
+                    // std's sleep, not tokio's: on Windows tokio's timer overslept by ~7 ms (up to 17 ms) of a
+                    // 16.7 ms slot and the queue overflowed; std uses a high-resolution waitable timer.
+                    let want = Duration::from_micros(wait as u64);
+                    let hold_started = Instant::now();
                     let held = tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_micros(wait as u64)) => true,
+                        _ = tokio::task::spawn_blocking(move || std::thread::sleep(want)) => true,
                         _ = stop.notified() => false,
                     };
-                    if !held {
+                    if !held || readers.lock().get(&key).map(|r| r.0) != Some(generation) {
                         break;
                     }
+                    let over = hold_started.elapsed().saturating_sub(want);
+                    over_total += over;
+                    over_max = over_max.max(over);
+                    holds += 1;
                 } else if wait < 0 {
                     late += 1;
                 }
@@ -478,12 +487,15 @@ impl State {
                     logged = Instant::now();
                     log::info!(
                         "Video from {key}: {w}x{h}, {decoded} frames decoded, {shown} shown ({late} late) in {:.0} s; \
-                         copy {:.1} ms avg, {:.1} ms max",
+                         copy {:.1} ms avg, {:.1} ms max; hold overshoot {:.1} ms avg, {:.1} ms max",
                         started.elapsed().as_secs_f64(),
                         copy_total.as_secs_f64() * 1000.0 / copies.max(1) as f64,
                         copy_max.as_secs_f64() * 1000.0,
+                        over_total.as_secs_f64() * 1000.0 / holds.max(1) as f64,
+                        over_max.as_secs_f64() * 1000.0,
                     );
                     (copy_total, copy_max, copies) = (Duration::ZERO, Duration::ZERO, 0);
+                    (over_total, over_max, holds) = (Duration::ZERO, Duration::ZERO, 0);
                     // What WebRTC itself got and decoded: against "decoded" above it shows pictures lost
                     // before they reached us. Asked on the side, so a slow answer never holds pictures up.
                     let (track, webrtc_last) = (track.clone(), webrtc_last.clone());

@@ -39,7 +39,7 @@ Window {
     Item {
         id: controls
         anchors.fill: parent
-        opacity: hideTimer.running || exitHover.hovered ? 1 : 0
+        opacity: hideTimer.running || exitHover.hovered || volHover.hovered || fullVolume.opened ? 1 : 0
         Behavior on opacity { NumberAnimation { duration: 200 } }
         function reveal() { hideTimer.restart() }
         Timer { id: hideTimer; interval: 2500 }
@@ -51,7 +51,25 @@ Window {
             width: info.implicitWidth + 18; height: info.implicitHeight + 10
             Text { id: info; anchors.centerIn: parent; text: backend.focusVideoInfo; color: "white"; font.family: Theme.font; font.pixelSize: 13; font.weight: Font.DemiBold }
         }
+        // Loudness of this share's sound, for us only.
         Rectangle {
+            id: volButton
+            visible: full.userId !== (backend.me.id || 0)
+            anchors.right: exitButton.left; anchors.top: parent.top; anchors.margins: 18; anchors.rightMargin: 10
+            width: 40; height: 40; radius: 20
+            color: volHover.hovered || fullVolume.opened ? Qt.rgba(1, 1, 1, 0.22) : Qt.rgba(0, 0, 0, 0.6)
+            Icon { anchors.centerIn: parent; name: "volume"; color: "white"; width: 20; height: 20 }
+            HoverHandler { id: volHover; cursorShape: Qt.PointingHandCursor }
+            TapHandler { onTapped: fullVolume.opened ? fullVolume.close() : fullVolume.open() }
+            ShareVolumePopup {
+                id: fullVolume
+                userId: full.userId
+                x: volButton.width - width
+                y: volButton.height + 8
+            }
+        }
+        Rectangle {
+            id: exitButton
             anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 18
             height: 40; radius: 20; width: exitRow.implicitWidth + 28
             color: exitHover.hovered ? Qt.rgba(1, 1, 1, 0.22) : Qt.rgba(0, 0, 0, 0.6)

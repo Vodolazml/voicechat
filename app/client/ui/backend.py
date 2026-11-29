@@ -442,7 +442,7 @@ class Backend(QObject):
                                    "memberCount", "active", "selected"])
         self.stage = ListModel(["id", "name", "initials", "color", "speaking", "muted", "deafened",
                                 "serverMuted", "streaming", "watching", "volume", "localMuted", "quality",
-                                "isMe", "keyChanged", "videoInfo", "videoDetail", "avatar", "camera",
+                                "screenVolume", "isMe", "keyChanged", "videoInfo", "videoDetail", "avatar", "camera",
                                 "cameraKey", "canWake"])
         self.messages = ListModel(["id", "authorId", "author", "initials", "color", "html", "raw", "time",
                                    "day", "showDay", "edited", "deleted", "mine", "mention", "grouped", "avatar",
@@ -603,6 +603,7 @@ class Backend(QObject):
         self.client_settings["ui_settings"] = self.ui
         audio = asdict(self.audio_settings)
         audio["user_volumes"] = {str(k): v for k, v in self.audio_settings.user_volumes.items()}
+        audio["screen_volumes"] = {str(k): v for k, v in self.audio_settings.screen_volumes.items()}
         self.client_settings["audio_settings"] = audio
         try:
             save_client_settings(self.client_settings)
@@ -614,6 +615,7 @@ class Backend(QObject):
         names = {f.name for f in fields(AudioSettings)}
         values = {k: v for k, v in stored.items() if k in names}
         values["user_volumes"] = {int(k): float(v) for k, v in stored.get("user_volumes", {}).items()}
+        values["screen_volumes"] = {int(k): float(v) for k, v in stored.get("screen_volumes", {}).items()}
         try:
             return AudioSettings(**values)
         except TypeError:
@@ -712,7 +714,8 @@ class Backend(QObject):
     focusVideoDetail = Property(str, lambda self: self._video_info.get(self._focus_user, ("", ""))[1],
                                 notify=videoInfoChanged)
     settings = Property("QVariantMap", lambda self: {**self.ui, **{
-        k: v for k, v in asdict(self.audio_settings).items() if k != "user_volumes"}}, notify=settingsChanged)
+        k: v for k, v in asdict(self.audio_settings).items() if k not in ("user_volumes", "screen_volumes")}},
+        notify=settingsChanged)
     inputDevices = Property("QVariantList", lambda self: ["", *self._inputs], notify=devicesChanged)
     outputDevices = Property("QVariantList", lambda self: ["", *self._outputs], notify=devicesChanged)
     screenPresets = Property("QVariantList", lambda self: [{"key": p.key, "title": p.title} for p in PRESETS],
@@ -1215,6 +1218,7 @@ class Backend(QObject):
                 "streaming": uid in self._streams,
                 "watching": (self._sharing and is_me) or uid in self._watching,
                 "volume": self.audio_settings.user_volumes.get(uid, 1.0),
+                "screenVolume": self.audio_settings.screen_volumes.get(uid, 1.0),
                 "localMuted": bool(mixer and uid in mixer.muted_users), "quality": self._quality.get(uid, 2),
                 "isMe": is_me, "keyChanged": uid in self._key_changed,
                 "videoInfo": self._video_info.get(uid, ("", ""))[0],
@@ -1600,6 +1604,23 @@ class Backend(QObject):
             self.call.set_user_volume(user_id, volume)
         self.stage.update(user_id, volume=volume)
         self._save()
+
+    @Slot(int, float)
+    def setScreenVolume(self, user_id: int, volume: float) -> None:
+        """The slider on someone's share: how loud their shared sound plays for us (0..2)."""
+        volume = max(0.0, min(2.0, volume))
+        if abs(volume - 1.0) < 1e-3:
+            self.audio_settings.screen_volumes.pop(user_id, None)
+        else:
+            self.audio_settings.screen_volumes[user_id] = volume
+        if self.call is not None:
+            self.call.apply_audio_settings(self.audio_settings)
+        self.stage.update(user_id, screenVolume=volume)
+        self._save()
+
+    @Slot(int, result=float)
+    def screenVolume(self, user_id: int) -> float:
+        return float(self.audio_settings.screen_volumes.get(user_id, 1.0))
 
     @Slot(int, bool)
     def setUserLocallyMuted(self, user_id: int, muted: bool) -> None:
@@ -2687,7 +2708,8 @@ class Backend(QObject):
                 "version": APP_VERSION, "python": sys.version, "system": py_platform.platform(),
                 "device": default_device_name(), "server": self.api.base_url, "online": self._online,
                 "call_state": self._call_state, "ping_ms": self._ping,
-                "audio": {k: v for k, v in asdict(self.audio_settings).items() if k != "user_volumes"},
+                "audio": {k: v for k, v in asdict(self.audio_settings).items()
+                          if k not in ("user_volumes", "screen_volumes")},
                 "inputs": self._inputs, "outputs": self._outputs,
             }
             with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:

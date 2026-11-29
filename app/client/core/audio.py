@@ -47,6 +47,7 @@ class AudioSettings:
     threshold_db: float = -45.0
     user_volumes: dict[int, float] = field(default_factory=dict)
     screen_volume: float = 1.0  # others' screen-share sound, 0..2
+    screen_volumes: dict[int, float] = field(default_factory=dict)  # per person, on top of screen_volume
 
 
 def list_devices() -> tuple[list[str], list[str]]:

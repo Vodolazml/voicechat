@@ -103,11 +103,26 @@ Rectangle {
     }
 
     Row {
-        visible: hover.hovered && tile.person.watching
+        id: tileButtons
+        visible: (hover.hovered || shareVolume.opened) && tile.person.watching
         anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 10
         spacing: 4
+        IconButton {
+            visible: !tile.person.isMe
+            glyph: "volume"; tip: "Громкость демонстрации"
+            active: tile.person.screenVolume !== undefined && Math.abs(tile.person.screenVolume - 1) > 0.01
+            fill: Qt.rgba(0, 0, 0, 0.55)
+            onClicked: shareVolume.opened ? shareVolume.close() : shareVolume.open()
+        }
         IconButton { glyph: "fullscreen"; tip: "Развернуть"; fill: Qt.rgba(0, 0, 0, 0.55); onClicked: tile.focusRequested() }
         IconButton { glyph: "close"; tip: tile.person.isMe ? "Остановить показ экрана" : "Перестать смотреть"; fill: Qt.rgba(0, 0, 0, 0.55); onClicked: tile.person.isMe ? backend.stopScreen() : backend.watch(tile.person.id, false) }
+    }
+
+    ShareVolumePopup {
+        id: shareVolume
+        userId: tile.person.id
+        x: tile.width - width - 10
+        y: tileButtons.y - height - 6
     }
 
     HoverHandler { id: hover }
@@ -130,6 +145,15 @@ Rectangle {
                 onMoved: (v) => backend.setUserVolume(tile.person.id, v)
             }
             height: 64
+            background: null
+        }
+        MenuItem {
+            visible: tile.person.streaming; height: visible ? 64 : 0
+            contentItem: SliderRow {
+                title: "Звук демонстрации"; from: 0; to: 2
+                value: tile.person.screenVolume === undefined ? 1 : tile.person.screenVolume
+                onMoved: (v) => backend.setScreenVolume(tile.person.id, v)
+            }
             background: null
         }
         MenuItem { text: tile.person.localMuted ? "Снова слышать" : "Заглушить у себя"; onTriggered: backend.setUserLocallyMuted(tile.person.id, !tile.person.localMuted) }

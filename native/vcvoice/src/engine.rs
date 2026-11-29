@@ -38,6 +38,8 @@ pub struct Settings {
     pub user_volumes: HashMap<String, f32>,
     /// Loudness of others' screen-share sound (0..2).
     pub screen_volume: f32,
+    /// Per person, on top of `screen_volume`: the slider on the share itself (0..2).
+    pub screen_volumes: HashMap<String, f32>,
 }
 
 impl Default for Settings {
@@ -56,6 +58,7 @@ impl Default for Settings {
             threshold_db: -45.0,
             user_volumes: HashMap::new(),
             screen_volume: 1.0,
+            screen_volumes: HashMap::new(),
         }
     }
 }
@@ -110,6 +113,7 @@ pub struct Mixer {
     /// Others' screen-share sound: stereo blocks (`STEREO` samples), played while we watch the share.
     screens: HashMap<i64, SpeakerBuffer>,
     pub screen_volume: f32,
+    pub screen_user_volume: HashMap<i64, f32>,
     effects: VecDeque<(Vec<f32>, bool)>,
     pub master_volume: f32,
     pub user_volume: HashMap<i64, f32>,
@@ -133,6 +137,7 @@ impl Mixer {
             speakers: HashMap::new(),
             screens: HashMap::new(),
             screen_volume: 1.0,
+            screen_user_volume: HashMap::new(),
             effects: VecDeque::new(),
             master_volume: 1.0,
             user_volume: HashMap::new(),
@@ -288,7 +293,8 @@ impl Mixer {
     fn mix_screens(&mut self, out: &mut [f32; STEREO]) -> bool {
         let mut active = false;
         let quiet = self.deafened;
-        for buffer in self.screens.values_mut() {
+        for (user_id, buffer) in self.screens.iter_mut() {
+            let gain = self.screen_volume * self.screen_user_volume.get(user_id).copied().unwrap_or(1.0);
             let mut starting = false;
             if !buffer.started {
                 if buffer.frames.len() < Self::SCREEN_START_FRAMES {
@@ -317,9 +323,9 @@ impl Mixer {
                 buffer.last = None;
                 continue;
             }
-            if (self.screen_volume - 1.0).abs() > 1e-3 {
+            if (gain - 1.0).abs() > 1e-3 {
                 for s in frame.iter_mut() {
-                    *s *= self.screen_volume;
+                    *s *= gain;
                 }
             }
             if starting && buffer.last.is_none() {
@@ -460,6 +466,11 @@ impl Engine {
             let mut mixer = self.shared.mixer.lock();
             mixer.master_volume = settings.output_volume;
             mixer.screen_volume = settings.screen_volume.clamp(0.0, 2.0);
+            mixer.screen_user_volume = settings
+                .screen_volumes
+                .iter()
+                .filter_map(|(k, v)| k.parse::<i64>().ok().map(|id| (id, v.clamp(0.0, 2.0))))
+                .collect();
             mixer.normalize = settings.normalize_voices;
             mixer.user_volume = settings
                 .user_volumes
@@ -1384,6 +1395,12 @@ mod tests {
         m.screen_volume = 0.5;
         assert!(m.mix(&mut out));
         assert!((out[0] - 2000.0).abs() < 50.0, "{}", out[0]);
+        m.screen_user_volume.insert(9, 0.5); // the share's own slider, on top of the general one
+        assert!(m.mix(&mut out));
+        assert!((out[0] - 1000.0).abs() < 50.0, "{}", out[0]);
+        m.screen_user_volume.insert(9, 0.0);
+        m.mix(&mut out);
+        assert!(out[0].abs() < 1.0, "{}", out[0]);
         m.deafened = true;
         assert!(!m.mix(&mut out), "deafened: no shared sound either");
         m.remove_screen(9);

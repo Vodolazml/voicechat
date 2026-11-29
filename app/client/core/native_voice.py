@@ -330,6 +330,7 @@ class NativeVoice:
     def _send_settings(self) -> None:
         data = asdict(self.settings)
         data["user_volumes"] = {str(k): float(v) for k, v in self.settings.user_volumes.items()}
+        data["screen_volumes"] = {str(k): float(v) for k, v in self.settings.screen_volumes.items()}
         self._send(cmd="settings", settings=data)
 
     def apply_settings(self, settings: AudioSettings) -> None:

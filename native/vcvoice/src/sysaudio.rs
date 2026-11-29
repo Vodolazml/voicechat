@@ -122,7 +122,8 @@ mod imp {
                 ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS { TargetProcessId: target, ProcessLoopbackMode: mode },
             },
         };
-        let mut variant = PROPVARIANT::default();
+        // Never dropped: PropVariantClear would free the blob, which is `params` on our stack.
+        let mut variant = std::mem::ManuallyDrop::new(PROPVARIANT::default());
         unsafe {
             let inner = &mut *variant.Anonymous.Anonymous;
             inner.vt = VT_BLOB;
@@ -134,7 +135,7 @@ mod imp {
         let (tx, rx) = std::sync::mpsc::channel();
         let handler: IActivateAudioInterfaceCompletionHandler = Activated(tx).into();
         let operation = unsafe {
-            ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&variant), &handler)
+            ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&*variant), &handler)
         }
         .map_err(|e| format!("this Windows cannot capture program sound ({e}); Windows 10 2004 or later is needed"))?;
         rx.recv_timeout(std::time::Duration::from_secs(5)).map_err(|_| "sound capture did not start in 5 s".to_string())?;

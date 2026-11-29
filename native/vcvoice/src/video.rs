@@ -47,7 +47,8 @@ use crate::sysaudio;
 /// Pictures of a camera are handed out under this offset plus the user id (same as the app).
 pub const CAMERA_KEY_OFFSET: i64 = 1_000_000_000;
 /// The window repaints a stream at most this often; more decoded pictures are dropped uncopied.
-const SHOW_FPS: f64 = 30.0;
+/// It was 30 until 0.6.6: a 55-60 fps share then reached the screen as an uneven 18-20 fps (2026-11-29).
+const SHOW_FPS: f64 = 60.0;
 const PREVIEW_FPS: f64 = 30.0;
 
 // If the encoder cannot keep up, fewer frames are handed to it, so it encodes every frame it gets instead
@@ -417,8 +418,8 @@ impl State {
         tokio::spawn(async move {
             let mut stream = NativeVideoStream::new(track.rtc_track());
             let mut sink = FrameSink::new(key, events);
-            let interval = Duration::from_secs_f64(1.0 / SHOW_FPS);
-            let mut due = Instant::now();
+            let mut pacer = ShowPacer::new(SHOW_FPS);
+            let clock = Instant::now();
             let (started, mut logged) = (Instant::now(), Instant::now());
             let (mut decoded, mut shown) = (0u64, 0u64);
             loop {
@@ -432,13 +433,12 @@ impl State {
                     break;
                 }
                 decoded += 1;
-                let now = Instant::now();
-                if now < due {
+                // By the picture's own time, not by when it got here: pictures arrive in clumps after the
+                // network and the decoder, and slots by arrival kept one of each clump (2026-11-29).
+                let at = if frame.timestamp_us > 0 { frame.timestamp_us } else { clock.elapsed().as_micros() as i64 };
+                if !pacer.take(at) {
                     continue; // dropped without a copy
                 }
-                // From the previous slot, not from this frame: "33 ms since the last one" with 35 fps
-                // coming in showed only every other frame (2026-11-13).
-                due = if due + interval < now { now + interval } else { due + interval };
                 shown += 1;
                 let picture = frame.buffer.to_i420();
                 let (w, h) = (picture.width(), picture.height());
@@ -1027,6 +1027,39 @@ async fn share_stats(
     }
 }
 
+/// Picks the pictures to show, at most `fps` a second, evenly by their timestamps. Slots run on from the
+/// previous slot (not from the last picture shown), so 35 fps coming in to a 30 fps limit shows about 30
+/// and not every other one; a picture a little early for its slot still counts, so timestamp jitter
+/// around a rate equal to the limit drops nothing.
+struct ShowPacer {
+    interval_us: i64,
+    next_us: Option<i64>,
+}
+
+impl ShowPacer {
+    fn new(fps: f64) -> Self {
+        Self { interval_us: (1_000_000.0 / fps) as i64, next_us: None }
+    }
+
+    fn take(&mut self, at_us: i64) -> bool {
+        let slack = self.interval_us / 2;
+        if let Some(next) = self.next_us {
+            // A jump back (a new stream, a clock reset) or far ahead starts over.
+            let jumped = at_us < next - 2 * 1_000_000 || at_us > next + 2 * 1_000_000;
+            if !jumped {
+                if at_us + slack < next {
+                    return false;
+                }
+                let from = next + self.interval_us;
+                self.next_us = Some(if from + slack < at_us { at_us + self.interval_us } else { from });
+                return true;
+            }
+        }
+        self.next_us = Some(at_us + self.interval_us);
+        true
+    }
+}
+
 /// Frames are made but none leave, and WebRTC's estimate has collapsed (a layer that nobody watches is
 /// paused by the server instead, and then its target is 0).
 fn stalled(made: bool, sent: bool, target_bps: f64) -> bool {
@@ -1081,6 +1114,41 @@ fn adapt_frame_rate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shown_of(fps: f64, times_us: impl Iterator<Item = i64>) -> usize {
+        let mut pacer = ShowPacer::new(fps);
+        times_us.filter(|t| pacer.take(*t)).count()
+    }
+
+    #[test]
+    fn pictures_under_the_limit_are_all_shown_even_with_jitter() {
+        // 55 fps with +-3 ms of jitter on the timestamps: every picture shows at a 60 fps limit.
+        let jitter = |i: i64| [0, 3000, -3000, 1500, -1500][(i % 5) as usize];
+        let times = (0..550).map(|i| 1_000_000 + i * 1_000_000 / 55 + jitter(i));
+        assert_eq!(shown_of(60.0, times), 550);
+        // 60 fps exactly at the limit, also jittered.
+        let times = (0..600).map(|i| 1_000_000 + i * 1_000_000 / 60 + jitter(i) / 2);
+        assert_eq!(shown_of(60.0, times), 600);
+    }
+
+    #[test]
+    fn faster_pictures_are_thinned_evenly_to_the_limit() {
+        let times = (0..1200).map(|i| 1_000_000 + i * 1_000_000 / 120); // 10 s at 120 fps
+        let shown = shown_of(60.0, times);
+        assert!((590..=610).contains(&shown), "{shown}");
+        let times = (0..350).map(|i| 1_000_000 + i * 1_000_000 / 35); // 35 fps to a 30 fps limit
+        let shown = shown_of(30.0, times);
+        assert!((290..=310).contains(&shown), "{shown}");
+    }
+
+    #[test]
+    fn a_jump_in_timestamps_starts_over() {
+        let mut pacer = ShowPacer::new(60.0);
+        assert!(pacer.take(50_000_000));
+        assert!(pacer.take(1_000)); // a new stream starts its clock again
+        assert!(!pacer.take(2_000));
+        assert!(pacer.take(1_000 + 16_667));
+    }
 
     #[test]
     fn a_share_is_stalled_only_when_the_estimate_collapsed() {

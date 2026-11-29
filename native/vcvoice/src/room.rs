@@ -23,7 +23,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::dsp::{FRAME, SAMPLE_RATE};
-use crate::engine::Shared;
+use crate::engine::{Shared, STEREO};
 use crate::events::Events;
 
 pub enum RoomCmd {
@@ -32,6 +32,8 @@ pub enum RoomCmd {
     LocalKey { id: String, key: Vec<u8> },
     RemoteKey { user_id: i64, id: String, key: Vec<u8> },
     Mute(bool),
+    /// Play `user_id`'s screen-share sound (while we watch their share) or stop it.
+    WatchSound { user_id: i64, on: bool },
 }
 
 /// Both sides derive the key slot from the key id, so a rotated key never collides with the old one.
@@ -66,6 +68,9 @@ pub struct RoomState {
     muted: bool,
     speakers: HashSet<i64>,
     video: (Vec<i64>, Vec<i64>),
+    /// Whose screen-share sound we play.
+    screen_sound: HashSet<i64>,
+    screen_generation: Arc<Mutex<HashMap<i64, u64>>>,
 }
 
 pub async fn run(shared: Arc<Shared>, events: Events, mut commands: mpsc::UnboundedReceiver<RoomCmd>) {
@@ -82,6 +87,8 @@ pub async fn run(shared: Arc<Shared>, events: Events, mut commands: mpsc::Unboun
         video: (Vec::new(), Vec::new()),
         muted: false,
         speakers: HashSet::new(),
+        screen_sound: HashSet::new(),
+        screen_generation: Arc::new(Mutex::new(HashMap::new())),
     };
     let mut room_events: Option<mpsc::UnboundedReceiver<RoomEvent>> = None;
     let (timer_tx, mut timer_rx) = mpsc::unbounded_channel::<i32>();
@@ -116,6 +123,7 @@ pub async fn run(shared: Arc<Shared>, events: Events, mut commands: mpsc::Unboun
                         state.remote_keys.insert(user_id, (id, key));
                         state.apply_remote_keys();
                     }
+                    RoomCmd::WatchSound { user_id, on } => state.watch_sound(user_id, on),
                     RoomCmd::Mute(muted) => {
                         state.muted = muted;
                         if let Some(s) = &state.session {
@@ -235,6 +243,7 @@ impl RoomState {
             let _ = s.room.close().await;
         }
         self.generation.lock().clear();
+        self.screen_generation.lock().clear();
         self.shared.mixer.lock().clear();
         if !self.speakers.is_empty() {
             self.speakers.clear();
@@ -285,9 +294,42 @@ impl RoomState {
     fn maybe_subscribe(&self, publication: &RemoteTrackPublication, identity: &ParticipantIdentity) {
         let Some(s) = &self.session else { return };
         let mine = user_id(&identity.0) == Some(s.my_id);
-        let wanted = !mine && publication.kind() == TrackKind::Audio && publication.source() == TrackSource::Microphone;
+        let uid = user_id(&identity.0);
+        let wanted = !mine
+            && publication.kind() == TrackKind::Audio
+            && match publication.source() {
+                TrackSource::Microphone => true,
+                TrackSource::ScreenshareAudio => uid.is_some_and(|u| self.screen_sound.contains(&u)),
+                _ => false,
+            };
         if wanted && !publication.is_subscribed() {
             publication.set_subscribed(true);
+        }
+    }
+
+    fn watch_sound(&mut self, uid: i64, on: bool) {
+        if on {
+            self.screen_sound.insert(uid);
+        } else {
+            self.screen_sound.remove(&uid);
+            self.screen_generation.lock().remove(&uid);
+            self.shared.mixer.lock().remove_screen(uid);
+        }
+        let Some(s) = &self.session else { return };
+        for (identity, participant) in s.room.remote_participants() {
+            if user_id(&identity.0) != Some(uid) {
+                continue;
+            }
+            for publication in participant.track_publications().values() {
+                if publication.source() != TrackSource::ScreenshareAudio {
+                    continue;
+                }
+                if on {
+                    self.maybe_subscribe(publication, &identity);
+                } else if publication.is_subscribed() {
+                    publication.set_subscribed(false);
+                }
+            }
         }
     }
 
@@ -348,7 +390,9 @@ impl RoomState {
                         .map(|s| s.room.remote_participants().keys().any(|i| user_id(&i.0) == Some(uid)))
                         .unwrap_or(false);
                     if !still_here {
-                        self.shared.mixer.lock().remove(uid);
+                        let mut mixer = self.shared.mixer.lock();
+                        mixer.remove(uid);
+                        mixer.remove_screen(uid);
                     }
                 }
                 self.report_participants();
@@ -360,10 +404,14 @@ impl RoomState {
             }
             RoomEvent::TrackUnpublished { .. } => self.report_video(),
             RoomEvent::TrackSubscribed { track, publication, participant } => {
-                if let (RemoteTrack::Audio(audio), TrackSource::Microphone) = (track, publication.source()) {
-                    if let Some(uid) = user_id(&participant.identity().0) {
-                        self.receive(audio, uid);
+                match (track, publication.source(), user_id(&participant.identity().0)) {
+                    (RemoteTrack::Audio(audio), TrackSource::Microphone, Some(uid)) => self.receive(audio, uid),
+                    (RemoteTrack::Audio(audio), TrackSource::ScreenshareAudio, Some(uid)) => {
+                        if self.screen_sound.contains(&uid) {
+                            self.receive_screen(audio, uid);
+                        }
                     }
+                    _ => {}
                 }
             }
             RoomEvent::ActiveSpeakersChanged { speakers } => {
@@ -450,6 +498,40 @@ impl RoomState {
             if g.get(&uid) == Some(&generation) {
                 g.remove(&uid);
                 shared.mixer.lock().remove(uid);
+            }
+        });
+    }
+}
+
+impl RoomState {
+    /// Someone's screen-share sound: stereo, straight into the mixer while we watch.
+    fn receive_screen(&self, track: RemoteAudioTrack, uid: i64) {
+        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
+        self.screen_generation.lock().insert(uid, generation);
+        let generations = self.screen_generation.clone();
+        let shared = self.shared.clone();
+        log::info!("Playing the screen-share sound of {uid}");
+        tokio::spawn(async move {
+            let mut stream = NativeAudioStream::new(track.rtc_track(), SAMPLE_RATE as i32, 2);
+            let mut pending: Vec<i16> = Vec::with_capacity(STEREO * 2);
+            while let Some(frame) = stream.next().await {
+                if generations.lock().get(&uid) != Some(&generation) {
+                    break;
+                }
+                pending.extend_from_slice(&frame.data);
+                let whole = pending.len() / STEREO * STEREO;
+                {
+                    let mut mixer = shared.mixer.lock();
+                    for block in pending[..whole].chunks_exact(STEREO) {
+                        mixer.put_screen(uid, block);
+                    }
+                }
+                pending.drain(..whole);
+            }
+            let mut g = generations.lock();
+            if g.get(&uid) == Some(&generation) {
+                g.remove(&uid);
+                shared.mixer.lock().remove_screen(uid);
             }
         });
     }

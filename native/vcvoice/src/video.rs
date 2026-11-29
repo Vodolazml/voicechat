@@ -9,7 +9,10 @@
 //! - Sharing: WebRTC's capturer grabs the screen or a window (`capture`); the graphics card encodes it
 //!   through Media Foundation (`cardenc`) when it can, otherwise WebRTC encodes it on the processor.
 //! - Camera: Media Foundation reads the webcam (`camera`), WebRTC encodes it.
+//! - The share's sound: the computer's sound without VoiceChat, or one window's program only (`sysaudio`),
+//!   as a stereo "screen share audio" track next to the picture. Viewers' voice engines play it.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -18,8 +21,11 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use livekit::e2ee::key_provider::{KeyProvider, KeyProviderOptions};
 use livekit::e2ee::{E2eeOptions, EncryptionType};
-use livekit::options::{DegradationPreference, TrackPublishOptions, VideoCodec, VideoEncoderBackend, VideoEncoding};
+use livekit::options::{AudioEncoding, DegradationPreference, TrackPublishOptions, VideoCodec, VideoEncoderBackend, VideoEncoding};
 use livekit::prelude::*;
+use livekit::webrtc::audio_frame::AudioFrame;
+use livekit::webrtc::audio_source::native::NativeAudioSource;
+use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::native::frame_cryptor::EncryptionState;
 use livekit::webrtc::prelude::{RtcVideoSource, VideoResolution};
 use livekit::webrtc::stats::RtcStats;
@@ -36,6 +42,7 @@ use crate::cardenc::CardEncoder;
 use crate::events::Events;
 use crate::room::{key_index, user_id};
 use crate::shm::FrameSink;
+use crate::sysaudio;
 
 /// Pictures of a camera are handed out under this offset plus the user id (same as the app).
 pub const CAMERA_KEY_OFFSET: i64 = 1_000_000_000;
@@ -54,6 +61,8 @@ const FPS_RECOVER_SECONDS: u64 = 45;
 /// minutes until the sharer rejoined). A fresh connection starts from a fresh estimate.
 const STALL_SECONDS: u64 = 10;
 /// Not more often than this, so a link that is really down is not hammered with connections.
+/// Stereo Opus for the share's sound: music and games, not speech.
+const SHARE_AUDIO_BITRATE: u64 = 128_000;
 const STALL_RECONNECT_GAP: Duration = Duration::from_secs(60);
 
 pub enum VideoCmd {
@@ -111,6 +120,8 @@ struct State {
     key_problem_at: HashMap<i64, Instant>,
     share_spec: Option<ShareSpec>,
     share: Option<Outgoing>,
+    /// The share's sound (its `stats` slot holds the task that feeds WebRTC).
+    share_audio: Option<Outgoing>,
     camera_spec: Option<CameraSpec>,
     camera: Option<Outgoing>,
     /// The card's encoder failed once in this run: the processor encodes until the app restarts.
@@ -137,6 +148,7 @@ pub async fn run(events: Events, tx: mpsc::UnboundedSender<VideoCmd>, mut comman
         key_problem_at: HashMap::new(),
         share_spec: None,
         share: None,
+        share_audio: None,
         camera_spec: None,
         camera: None,
         card_failed: false,
@@ -458,6 +470,9 @@ impl State {
         if let Some(mut share) = self.share.take() {
             share.halt();
         }
+        if let Some(mut audio) = self.share_audio.take() {
+            audio.halt();
+        }
     }
 
     fn halt_camera(&mut self) {
@@ -477,7 +492,101 @@ impl State {
             share.halt();
             self.unpublish(&share.sid).await;
         }
+        if let Some(mut audio) = self.share_audio.take() {
+            audio.halt();
+            self.unpublish(&audio.sid).await;
+        }
         self.report_tracks();
+    }
+
+    /// The share's sound, next to its picture. Without it the picture still goes out (old Windows, no
+    /// sound device): the person only hears why.
+    async fn start_share_audio(&mut self, spec: &ShareSpec, generation: u64) {
+        if !spec.audio {
+            return;
+        }
+        let Some(room) = self.session.as_ref().map(|s| s.room.clone()) else { return };
+        // A shared window: only its program. A screen: everything but VoiceChat (its voices and sounds).
+        let scope = (spec.kind == "window")
+            .then(|| sysaudio::window_process(spec.ident))
+            .flatten()
+            .filter(|pid| *pid != spec.app_pid)
+            .map(sysaudio::Scope::Only)
+            .unwrap_or(sysaudio::Scope::AllExcept(if spec.app_pid > 0 { spec.app_pid } else { std::process::id() }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (block_tx, mut block_rx) = mpsc::channel::<Vec<i16>>(32);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let thread = {
+            let stop = stop.clone();
+            let tx = self.tx.clone();
+            std::thread::Builder::new()
+                .name("share-sound".into())
+                .spawn(move || {
+                    let result = sysaudio::run(scope, stop.clone(), ready_tx, |block| {
+                        let _ = block_tx.try_send(block.to_vec()); // a stalled network drops sound, never blocks
+                    });
+                    if let Err(reason) = result {
+                        if !stop.load(Ordering::Relaxed) {
+                            let _ = tx.send(VideoCmd::Failed { kind: "screen_audio", generation, reason, card: false });
+                        }
+                    }
+                })
+                .ok()
+        };
+        let ready = tokio::task::spawn_blocking(move || ready_rx.recv_timeout(Duration::from_secs(8)))
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+        let failed = match ready {
+            Some(Ok(())) => None,
+            Some(Err(e)) => Some(e),
+            None => Some("no answer from the sound capture".to_string()),
+        };
+        if let Some(reason) = failed {
+            stop.store(true, Ordering::Relaxed);
+            log::warn!("Screen share sound not available: {reason}");
+            self.problem("screen_audio", "Звук демонстрации недоступен, показываю без звука");
+            return;
+        }
+        let source = NativeAudioSource::new(
+            AudioSourceOptions { echo_cancellation: false, noise_suppression: false, auto_gain_control: false },
+            sysaudio::RATE,
+            sysaudio::CHANNELS as u32,
+            200,
+        );
+        let track = LocalAudioTrack::create_audio_track("screen-audio", RtcAudioSource::Native(source.clone()));
+        let mut options = TrackPublishOptions::default();
+        options.source = TrackSource::ScreenshareAudio;
+        options.dtx = false; // music and games: no gaps
+        options.red = false;
+        options.audio_encoding = Some(AudioEncoding { max_bitrate: SHARE_AUDIO_BITRATE });
+        let publication = match room.local_participant().publish_track(LocalTrack::Audio(track), options).await {
+            Ok(p) => p,
+            Err(e) => {
+                stop.store(true, Ordering::Relaxed);
+                log::warn!("Publishing the share's sound failed: {e}");
+                self.problem("screen_audio", "Не удалось передать звук демонстрации");
+                return;
+            }
+        };
+        if let Some((id, _)) = self.local_key.clone() {
+            self.use_local_key_index(key_index(&id));
+        }
+        let pump = tokio::spawn(async move {
+            while let Some(samples) = block_rx.recv().await {
+                let frame = AudioFrame {
+                    samples_per_channel: (samples.len() / sysaudio::CHANNELS) as u32,
+                    data: Cow::Owned(samples),
+                    sample_rate: sysaudio::RATE,
+                    num_channels: sysaudio::CHANNELS as u32,
+                };
+                if let Err(e) = source.capture_frame(&frame).await {
+                    log::debug!("Share sound frame dropped: {e}");
+                }
+            }
+        });
+        log::info!("Screen share sound: {scope:?}");
+        self.share_audio = Some(Outgoing { generation, sid: publication.sid(), stop, thread, stats: Some(pump) });
     }
 
     async fn stop_camera(&mut self) {
@@ -607,6 +716,7 @@ impl State {
         ));
         self.share = Some(Outgoing { generation, sid: publication.sid(), stop, thread, stats: Some(stats) });
         self.report_tracks();
+        self.start_share_audio(&spec, generation).await;
     }
 
     async fn start_camera(&mut self) {
@@ -699,6 +809,16 @@ impl State {
     }
 
     async fn failed(&mut self, kind: &'static str, generation: u64, reason: String, card: bool) {
+        if kind == "screen_audio" {
+            // The sound stopped mid-share (the sound device went away): the picture carries on.
+            if let Some(mut audio) = self.share_audio.take_if(|a| a.generation == generation) {
+                log::warn!("Screen share sound stopped: {reason}");
+                audio.halt();
+                self.unpublish(&audio.sid).await;
+                self.problem("screen_audio", "Звук демонстрации пропал, картинка идёт дальше");
+            }
+            return;
+        }
         if kind == "screen" {
             if self.share.as_ref().map(|s| s.generation) != Some(generation) {
                 return;

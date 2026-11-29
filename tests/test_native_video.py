@@ -70,6 +70,7 @@ def test_native_share_command(monkeypatch):
     command = share.command()
     assert command["kind"] == "monitor" and command["ident"] == "2"
     assert command["rect"] == [1920, 0, 2560, 1440]
+    assert command["audio"] is True and command["app_pid"] == os.getpid()  # VoiceChat's own sound is left out
     assert (command["width"], command["height"], command["fps"]) == (1920, 1080, 60)
     share.engine_stats = {"encoded_fps": 59.0, "encoder": "NVIDIA H.264 Encoder MFT (видеокарта)"}
     assert share.stats()["encoded_fps"] == 59.0 and share.stats()["source_width"] == 2560
@@ -167,7 +168,7 @@ def test_new_and_old_apps_see_each_other(qapp, monkeypatch):
         share = None
         if os.environ.get("DISPLAY"):
             monkeypatch.setenv("VOICECHAT_TEST_CAPTURE", "1")
-            share = NativeScreenShare(1, PRESETS_BY_KEY["720p30"])
+            share = NativeScreenShare(1, PRESETS_BY_KEY["720p30"], audio=False)  # no sound capture on Linux
             share._rect = (0, 0, 1280, 720)
             session.start_screen(share)
         assert wait(lambda: (hub.received(9) or {}).get("fps", 0) > 5, 20), "no picture from the old app"

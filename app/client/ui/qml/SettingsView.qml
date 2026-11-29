@@ -186,6 +186,8 @@ Rectangle {
                         current: root.s.screen_preset
                         onPicked: (v) => backend.setSetting("screen_preset", v)
                     }
+                    Toggle { title: "Передавать звук компьютера"; hint: "Друзья слышат игру, видео и музыку. Звук VoiceChat (ваши голоса) не передаётся. При показе окна — только звук этой программы. Нужна Windows 10 2004 или новее"; checked: root.s.share_audio !== false; onToggled: (v) => backend.setSetting("share_audio", v) }
+                    SliderRow { title: "Громкость чужих демонстраций"; from: 0; to: 2; value: root.s.screen_volume === undefined ? 1 : root.s.screen_volume; onMoved: (v) => backend.setSetting("screen_volume", v) }
                     Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.muted; font.family: Theme.font; font.pixelSize: 13
                         text: "Смотреть трансляцию друга: кнопка «Смотреть» на его плитке. Двойной клик разворачивает картинку в окне, F11 или ещё один двойной клик открывают видео на весь экран. Пока вы не смотрите, видео не скачивается и не тратит интернет." }
                                     }

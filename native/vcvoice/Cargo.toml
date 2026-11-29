@@ -1,6 +1,6 @@
 [package]
 name = "vcvoice"
-version = "0.6.5"
+version = "0.6.6"
 edition = "2021"
 description = "VoiceChat voice engine: microphone, processing, LiveKit voice connection, mixing and speakers in one native process"
 publish = false
@@ -23,7 +23,13 @@ memmap2 = "0.9"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_System_Threading", "Win32_Foundation", "Win32_Media", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Memory", "Win32_Security", "Win32_Graphics_Gdi", "Win32_UI_HiDpi"] }
 # Video: the card's own H.264 encoder and the webcam, both through Media Foundation.
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Ole", "Win32_Media_DirectShow"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Ole", "Win32_Media_DirectShow", "Win32_Media_Audio", "Win32_System_Threading", "Win32_Security", "Win32_UI_WindowsAndMessaging"] }
+# COM objects of our own (the completion handler of the screen-share sound capture).
+windows-core = "0.62"
+
+# The livekit crate with one change (stereo flag for screen-share sound): see vendor/livekit/VOICECHAT.md.
+[patch.crates-io]
+livekit = { path = "vendor/livekit" }
 
 [profile.release]
 opt-level = 3

@@ -825,8 +825,9 @@ class NativeScreenShare:
     """A screen share run by the voice engine: it captures, scales and encodes. This only says what to share
     and keeps the engine's numbers for the status line (same `stats()` as ScreenCapturer)."""
 
-    def __init__(self, monitor: int, preset: Preset, kind: str = "monitor") -> None:
+    def __init__(self, monitor: int, preset: Preset, kind: str = "monitor", audio: bool = True) -> None:
         info = resolve_source(kind, monitor)
+        self.audio = audio
         self.kind = info["kind"]
         self.monitor = info["index"]
         self._ident = monitor if self.kind == "window" else info["index"]
@@ -843,7 +844,9 @@ class NativeScreenShare:
     def command(self) -> dict:
         return {"kind": self.kind, "ident": str(self._ident), "rect": list(self._rect), "width": self.width,
                 "height": self.height, "fps": self.fps, "bitrate": self.max_bitrate,
-                "encoder": os.environ.get("VOICECHAT_VIDEO_ENCODER", "")}
+                "encoder": os.environ.get("VOICECHAT_VIDEO_ENCODER", ""),
+                # The computer's sound goes with it, without VoiceChat's own (our process and its engine).
+                "audio": bool(self.audio), "app_pid": os.getpid()}
 
     def stats(self) -> dict:
         stats = {"capture_fps": 0.0, "sent_fps": 0.0, "width": self.width, "height": self.height,

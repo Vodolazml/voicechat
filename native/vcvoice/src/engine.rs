@@ -36,6 +36,8 @@ pub struct Settings {
     pub auto_threshold: bool,
     pub threshold_db: f32,
     pub user_volumes: HashMap<String, f32>,
+    /// Loudness of others' screen-share sound (0..2).
+    pub screen_volume: f32,
 }
 
 impl Default for Settings {
@@ -53,6 +55,7 @@ impl Default for Settings {
             auto_threshold: true,
             threshold_db: -45.0,
             user_volumes: HashMap::new(),
+            screen_volume: 1.0,
         }
     }
 }
@@ -99,8 +102,14 @@ struct SpeakerBuffer {
     last: Option<Vec<f32>>,
 }
 
+/// One 10 ms block of interleaved stereo (left, right) as the speakers play it.
+pub const STEREO: usize = FRAME * 2;
+
 pub struct Mixer {
     speakers: HashMap<i64, SpeakerBuffer>,
+    /// Others' screen-share sound: stereo blocks (`STEREO` samples), played while we watch the share.
+    screens: HashMap<i64, SpeakerBuffer>,
+    pub screen_volume: f32,
     effects: VecDeque<(Vec<f32>, bool)>,
     pub master_volume: f32,
     pub user_volume: HashMap<i64, f32>,
@@ -115,10 +124,15 @@ pub struct Mixer {
 impl Mixer {
     const START_FRAMES: usize = 2;
     const MAX_FRAMES: usize = 12;
+    // Music and games buffer a little more than voices: a gap is worse than 40 ms of delay.
+    const SCREEN_START_FRAMES: usize = 4;
+    const SCREEN_MAX_FRAMES: usize = 20;
 
     fn new() -> Self {
         Self {
             speakers: HashMap::new(),
+            screens: HashMap::new(),
+            screen_volume: 1.0,
             effects: VecDeque::new(),
             master_volume: 1.0,
             user_volume: HashMap::new(),
@@ -152,8 +166,30 @@ impl Mixer {
         self.speakers.remove(&user_id);
     }
 
+    /// A stereo block of `user_id`'s screen-share sound.
+    pub fn put_screen(&mut self, user_id: i64, block: &[i16]) {
+        if block.len() != STEREO {
+            return;
+        }
+        let buffer = self.screens.entry(user_id).or_insert_with(|| SpeakerBuffer {
+            frames: VecDeque::new(),
+            leveler: Leveler::new(-20.0, 1.0, 1.0),
+            started: false,
+            last: None,
+        });
+        buffer.frames.push_back(block.iter().map(|s| *s as f32).collect());
+        while buffer.frames.len() > Self::SCREEN_MAX_FRAMES {
+            buffer.frames.pop_front();
+        }
+    }
+
+    pub fn remove_screen(&mut self, user_id: i64) {
+        self.screens.remove(&user_id);
+    }
+
     pub fn clear(&mut self) {
         self.speakers.clear();
+        self.screens.clear();
         self.effects.clear();
     }
 
@@ -164,9 +200,10 @@ impl Mixer {
         }
     }
 
-    /// One 10 ms frame of everything that should be heard, or None for silence.
-    fn mix(&mut self, out: &mut [f32; FRAME]) -> bool {
-        out.fill(0.0);
+    /// One 10 ms stereo block of everything that should be heard; false for silence.
+    fn mix(&mut self, stereo: &mut [f32; STEREO]) -> bool {
+        let mut mono = [0f32; FRAME];
+        let out = &mut mono;
         let mut active = false;
         let quiet_all = self.deafened;
         for (user_id, buffer) in self.speakers.iter_mut() {
@@ -227,17 +264,79 @@ impl Mixer {
                 active = true;
             }
         }
+        for (pair, m) in stereo.chunks_exact_mut(2).zip(mono.iter()) {
+            pair[0] = *m;
+            pair[1] = *m;
+        }
+        if self.mix_screens(stereo) {
+            active = true;
+        }
         if !active {
             self.limiter.gain = 1.0;
             return false;
         }
         if (self.master_volume - 1.0).abs() > 1e-3 {
-            for s in out.iter_mut() {
+            for s in stereo.iter_mut() {
                 *s *= self.master_volume;
             }
         }
-        self.limiter.process(out);
+        self.limiter.process(stereo);
         true
+    }
+
+    /// Adds the screen-share sound we watch; true if any played.
+    fn mix_screens(&mut self, out: &mut [f32; STEREO]) -> bool {
+        let mut active = false;
+        let quiet = self.deafened;
+        for buffer in self.screens.values_mut() {
+            let mut starting = false;
+            if !buffer.started {
+                if buffer.frames.len() < Self::SCREEN_START_FRAMES {
+                    continue;
+                }
+                buffer.started = true;
+                starting = true;
+            }
+            let Some(mut frame) = buffer.frames.pop_front() else {
+                buffer.started = false;
+                if let Some(last) = buffer.last.take() {
+                    if !quiet {
+                        // Fade the last block out mirrored (per channel) instead of cutting it: no click.
+                        let n = FRAME as f32 - 1.0;
+                        for i in 0..FRAME {
+                            let fade = 1.0 - i as f32 / n;
+                            out[2 * i] += last[STEREO - 2 - 2 * i] * fade;
+                            out[2 * i + 1] += last[STEREO - 1 - 2 * i] * fade;
+                        }
+                        active = true;
+                    }
+                }
+                continue;
+            };
+            if quiet {
+                buffer.last = None;
+                continue;
+            }
+            if (self.screen_volume - 1.0).abs() > 1e-3 {
+                for s in frame.iter_mut() {
+                    *s *= self.screen_volume;
+                }
+            }
+            if starting && buffer.last.is_none() {
+                let n = FRAME as f32;
+                for (i, pair) in frame.chunks_exact_mut(2).enumerate() {
+                    let g = i as f32 / n;
+                    pair[0] *= g;
+                    pair[1] *= g;
+                }
+            }
+            for (o, s) in out.iter_mut().zip(frame.iter()) {
+                *o += *s;
+            }
+            buffer.last = Some(frame);
+            active = true;
+        }
+        active
     }
 
     fn take_stats(&mut self) -> (HashMap<i64, u32>, HashMap<i64, u32>) {
@@ -264,6 +363,8 @@ struct Counters {
     clipped_frames: u64,
     min_headroom: f32,
     played_peak: f32,
+    /// Largest left-right difference played (0 for mono sound).
+    played_side: f32,
 }
 
 pub struct Shared {
@@ -358,6 +459,7 @@ impl Engine {
         {
             let mut mixer = self.shared.mixer.lock();
             mixer.master_volume = settings.output_volume;
+            mixer.screen_volume = settings.screen_volume.clamp(0.0, 2.0);
             mixer.normalize = settings.normalize_voices;
             mixer.user_volume = settings
                 .user_volumes
@@ -434,6 +536,7 @@ impl Engine {
             "muted": self.shared.muted.load(Ordering::SeqCst), "mode": s.mode,
             "delay_ms": self.shared.delay_ms.load(Ordering::Relaxed),
             "played_peak_db": round1(dsp::db(c.played_peak)),
+            "played_side_db": round1(dsp::db(c.played_side)),
             "heard": heard.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
             "underruns": underruns.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
         });
@@ -579,12 +682,14 @@ fn open_fake(shared: &Arc<Shared>, kind: String) -> Streams {
                 }
             }
             capture.push_interleaved(block.iter().map(|v| *v), 1);
-            let mut heard = 0f32;
+            let (mut heard, mut side) = (0f32, 0f32);
             for _ in 0..FRAME {
-                heard = heard.max(playback.next_sample().abs());
+                let (l, r) = playback.next_sample();
+                heard = heard.max(l.abs()).max(r.abs());
+                side = side.max((l - r).abs());
             }
             if heard > 1.0 {
-                shared_heard(&playback.shared, heard);
+                shared_heard(&playback.shared, heard, side);
             }
             tick += 1;
             let due = start + Duration::from_millis(10 * tick);
@@ -598,9 +703,10 @@ fn open_fake(shared: &Arc<Shared>, kind: String) -> Streams {
     Streams::Fake(stop)
 }
 
-fn shared_heard(shared: &Shared, peak: f32) {
+fn shared_heard(shared: &Shared, peak: f32, side: f32) {
     let mut c = shared.counters.lock();
     c.played_peak = c.played_peak.max(peak);
+    c.played_side = c.played_side.max(side);
 }
 
 fn device_thread(shared: Arc<Shared>, commands: mpsc::Receiver<Command>) {
@@ -881,10 +987,18 @@ fn open_streams(shared: &Arc<Shared>) -> Result<Streams, String> {
                         p.note_latency(info);
                         let frames = data.len() / out_channels;
                         for i in 0..frames {
-                            let v = p.next_sample() / I16_MAX;
-                            let sample: $t = cpal::Sample::from_sample(v.clamp(-1.0, 1.0));
+                            let (l, r) = p.next_sample();
+                            let (l, r) = ((l / I16_MAX).clamp(-1.0, 1.0), (r / I16_MAX).clamp(-1.0, 1.0));
+                            let mid: $t = cpal::Sample::from_sample(0.5 * (l + r));
                             for ch in 0..out_channels {
-                                data[i * out_channels + ch] = sample;
+                                // Left and right on the first two channels; a mono device, or the other
+                                // speakers of a surround set, get the middle as before.
+                                data[i * out_channels + ch] = match (out_channels, ch) {
+                                    (1, _) => mid,
+                                    (_, 0) => cpal::Sample::from_sample(l),
+                                    (_, 1) => cpal::Sample::from_sample(r),
+                                    _ => mid,
+                                };
                             }
                         }
                     },
@@ -1133,22 +1247,28 @@ impl Capture {
 
 struct Playback {
     shared: Arc<Shared>,
-    resampler: Option<Resampler>,
+    /// Left and right, resampled alike (same rates, so they always give the same count).
+    resampler: Option<(Resampler, Resampler)>,
+    /// Interleaved stereo at the device's rate.
     queue: VecDeque<f32>,
-    frame: [f32; FRAME],
+    frame: [f32; STEREO],
+    mono: [f32; FRAME],
     pcm: [i16; FRAME],
     out: Vec<f32>,
+    out_right: Vec<f32>,
 }
 
 impl Playback {
     fn new(shared: Arc<Shared>, rate: u32) -> Self {
         Self {
             shared,
-            resampler: Resampler::new(SAMPLE_RATE, rate),
-            queue: VecDeque::with_capacity(8192),
-            frame: [0.0; FRAME],
+            resampler: Resampler::new(SAMPLE_RATE, rate).zip(Resampler::new(SAMPLE_RATE, rate)),
+            queue: VecDeque::with_capacity(16384),
+            frame: [0.0; STEREO],
+            mono: [0.0; FRAME],
             pcm: [0; FRAME],
             out: Vec::with_capacity(2048),
+            out_right: Vec::with_capacity(2048),
         }
     }
 
@@ -1156,16 +1276,19 @@ impl Playback {
         let t = info.timestamp();
         if let Some(d) = t.playback.duration_since(&t.callback) {
             // Echo path delay for WebRTC: what is about to play plus the capture side (~10-20 ms).
-            let ms = d.as_millis() as i32 + self.queue.len() as i32 / 48 + 20;
+            let ms = d.as_millis() as i32 + self.queue.len() as i32 / 96 + 20;
             self.shared.delay_ms.store(ms.clamp(10, 500), Ordering::Relaxed);
         }
     }
 
-    fn next_sample(&mut self) -> f32 {
-        if self.queue.is_empty() {
+    /// The next (left, right) sample at the device's rate.
+    fn next_sample(&mut self) -> (f32, f32) {
+        if self.queue.len() < 2 {
             self.refill();
         }
-        self.queue.pop_front().unwrap_or(0.0)
+        let l = self.queue.pop_front().unwrap_or(0.0);
+        let r = self.queue.pop_front().unwrap_or(l);
+        (l, r)
     }
 
     fn refill(&mut self) {
@@ -1177,17 +1300,26 @@ impl Playback {
         if !active {
             self.frame.fill(0.0);
         }
-        // The echo canceller hears exactly what the speakers play (UI sounds included).
+        for (m, pair) in self.mono.iter_mut().zip(self.frame.chunks_exact(2)) {
+            *m = 0.5 * (pair[0] + pair[1]);
+        }
+        // The echo canceller hears what the speakers play (UI sounds and shared sound included), as mono.
         if let Some(apm) = self.shared.apm.lock().as_mut() {
             if self.shared.settings.read().echo_cancellation {
-                dsp::to_i16(&self.frame, &mut self.pcm);
+                dsp::to_i16(&self.mono, &mut self.pcm);
                 let _ = apm.0.process_reverse_stream(&mut self.pcm, SAMPLE_RATE as i32, 1);
             }
         }
-        if let Some(r) = self.resampler.as_mut() {
+        if let Some((left, right)) = self.resampler.as_mut() {
+            let (l, r): (Vec<f32>, Vec<f32>) = self.frame.chunks_exact(2).map(|p| (p[0], p[1])).unzip();
             self.out.clear();
-            r.push(&self.frame, &mut self.out);
-            self.queue.extend(self.out.iter().copied());
+            self.out_right.clear();
+            left.push(&l, &mut self.out);
+            right.push(&r, &mut self.out_right);
+            for (a, b) in self.out.iter().zip(self.out_right.iter()) {
+                self.queue.push_back(*a);
+                self.queue.push_back(*b);
+            }
         } else {
             self.queue.extend(self.frame.iter().copied());
         }
@@ -1221,12 +1353,39 @@ mod tests {
         for _ in 0..4 {
             m.put(5, &frame);
         }
-        let mut out = [0.0; FRAME];
+        let mut out = [0.0; STEREO];
         assert!(m.mix(&mut out));
+        assert_eq!(out[0], out[1], "a voice plays in the middle");
         m.muted_users.insert(5);
         assert!(!m.mix(&mut out));
         m.deafened = true;
         m.play_effect(&vec![1000i16; FRAME * 2], 1.0, true);
         assert!(m.mix(&mut out), "spoken prompts play while deafened");
+    }
+
+    #[test]
+    fn screen_sound_is_stereo_and_follows_its_volume() {
+        let mut m = Mixer::new();
+        let mut block = vec![0i16; STEREO];
+        for pair in block.chunks_exact_mut(2) {
+            pair[0] = 4000; // left only
+        }
+        for _ in 0..3 {
+            m.put_screen(9, &block);
+        }
+        let mut out = [0.0; STEREO];
+        assert!(!m.mix(&mut out), "buffers 40 ms first");
+        for _ in 0..6 {
+            m.put_screen(9, &block);
+        }
+        assert!(m.mix(&mut out));
+        assert!(m.mix(&mut out));
+        assert!(out[0] > 3000.0 && out[1].abs() < 1.0, "left stays left: {} {}", out[0], out[1]);
+        m.screen_volume = 0.5;
+        assert!(m.mix(&mut out));
+        assert!((out[0] - 2000.0).abs() < 50.0, "{}", out[0]);
+        m.deafened = true;
+        assert!(!m.mix(&mut out), "deafened: no shared sound either");
+        m.remove_screen(9);
     }
 }

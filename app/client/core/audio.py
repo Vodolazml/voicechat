@@ -46,6 +46,7 @@ class AudioSettings:
     auto_threshold: bool = True
     threshold_db: float = -45.0
     user_volumes: dict[int, float] = field(default_factory=dict)
+    screen_volume: float = 1.0  # others' screen-share sound, 0..2
 
 
 def list_devices() -> tuple[list[str], list[str]]:

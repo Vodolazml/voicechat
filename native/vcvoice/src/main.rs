@@ -11,6 +11,7 @@ mod events;
 mod keys;
 mod room;
 mod shm;
+mod sysaudio;
 mod video;
 
 use std::io::BufRead;
@@ -137,6 +138,9 @@ fn main() {
                 engine.set_muted(on);
                 let _ = room_tx.send(RoomCmd::Mute(on));
             }
+            "watch_sound" => {
+                let _ = room_tx.send(RoomCmd::WatchSound { user_id: num(&msg["user_id"], 0), on: msg["on"].as_bool().unwrap_or(false) });
+            }
             "deafen" => engine.set_deafened(msg["on"].as_bool().unwrap_or(false)),
             "ptt" => engine.set_ptt(msg["down"].as_bool().unwrap_or(false)),
             "mute_user" => engine.set_user_muted(msg["user_id"].as_i64().unwrap_or(0), msg["on"].as_bool().unwrap_or(false)),
@@ -246,6 +250,8 @@ fn video_main(events: Events) {
                     fps: num(&msg["fps"], 30).clamp(1, 120) as u32,
                     bitrate: num(&msg["bitrate"], 5_000_000).max(100_000) as u64,
                     encoder: msg["encoder"].as_str().unwrap_or("").to_string(),
+                    audio: msg["audio"].as_bool().unwrap_or(false),
+                    app_pid: num(&msg["app_pid"], 0) as u32,
                 };
                 let _ = video_tx.send(VideoCmd::Share(spec));
             }
@@ -294,6 +300,7 @@ fn selftest() {
     }
     let spec = capture::ShareSpec {
         kind: "monitor".into(), ident: 1, rect: (0, 0, 0, 0), width, height, fps, bitrate: 12_000_000, encoder: String::new(),
+        audio: false, app_pid: 0,
     };
     let stop = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(capture::CaptureCounters::default());
@@ -340,5 +347,31 @@ fn selftest() {
     }
     cam_stop.store(true, Ordering::Relaxed);
     let _ = thread.join();
+    // The share's sound: 3 s of everything but this process (play something to see a level).
+    let sound_stop = Arc::new(AtomicBool::new(false));
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let level = Arc::new(parking_lot::Mutex::new((0u64, 0i32)));
+    let sound = {
+        let sound_stop = sound_stop.clone();
+        let level = level.clone();
+        std::thread::spawn(move || {
+            sysaudio::run(sysaudio::Scope::AllExcept(std::process::id()), sound_stop, ready_tx, |block| {
+                let mut l = level.lock();
+                l.0 += 1;
+                l.1 = l.1.max(block.iter().map(|s| (*s as i32).abs()).max().unwrap_or(0));
+            })
+        })
+    };
+    match ready_rx.recv_timeout(Duration::from_secs(8)) {
+        Ok(Ok(())) => {
+            std::thread::sleep(Duration::from_secs(3));
+            let (blocks, peak) = *level.lock();
+            report["sound"] = json!({"blocks_per_s": blocks as f64 / 3.0, "peak": peak});
+        }
+        Ok(Err(e)) => report["sound"] = json!({"error": e}),
+        Err(_) => report["sound"] = json!({"error": "no answer in 8 s"}),
+    }
+    sound_stop.store(true, Ordering::Relaxed);
+    let _ = sound.join();
     println!("{report}");
 }

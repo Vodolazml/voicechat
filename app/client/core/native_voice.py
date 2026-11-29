@@ -190,6 +190,8 @@ class NativeVoice:
             self._send_remote_key(user_id)
         if self._connection:
             self._send(cmd="connect", **self._connection)
+        for user_id in self._video_watching:
+            self._send(cmd="watch_sound", user_id=int(user_id), on=True)
 
     def _read_log(self, proc: subprocess.Popen) -> None:
         for raw in proc.stderr:
@@ -423,6 +425,8 @@ class NativeVoice:
             self._video_restarts = 0
         elif cmd == "vdisconnect":
             self._video_commands.clear()
+            for user_id in self._video_watching:
+                self._send(cmd="watch_sound", user_id=int(user_id), on=False)
             self._video_watching.clear()
             self._stop_video_process()
             return
@@ -432,6 +436,8 @@ class NativeVoice:
             self._video_commands.pop(cmd.removesuffix("_stop"), None)
         elif cmd == "watch":
             (self._video_watching.add if args.get("on") else self._video_watching.discard)(int(args["user_id"]))
+            # The voice engine plays the share's sound while we watch its picture.
+            self._send(cmd="watch_sound", user_id=int(args["user_id"]), on=bool(args.get("on")))
         if self._video_proc is None:
             if cmd != "vconnect":
                 return  # remembered; sent when the process starts

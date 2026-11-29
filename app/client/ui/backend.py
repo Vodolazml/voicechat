@@ -66,7 +66,7 @@ UI_DEFAULTS: dict[str, Any] = {
     "voice_prompts": True,
     "overlay_x": 0.02, "overlay_y": 0.03,
     "accent": "#7c5cff", "compact": False, "close_to_tray": True, "autostart": False,
-    "screen_preset": "1080p60", "screen_monitor": 1, "camera_id": "",
+    "screen_preset": "1080p60", "screen_monitor": 1, "camera_id": "", "share_audio": True,
 }
 
 
@@ -1695,7 +1695,7 @@ class Backend(QObject):
         try:
             my_id = self._me.get("id", 0)
             if self._native_video():
-                capturer = NativeScreenShare(ident, preset, kind=kind)
+                capturer = NativeScreenShare(ident, preset, kind=kind, audio=bool(self.ui.get("share_audio", True)))
             else:
                 capturer = ScreenCapturer(ident, preset, preview=lambda image: self._active and video_hub().push_image(my_id, image),
                                           kind=kind)
@@ -2424,6 +2424,8 @@ class Backend(QObject):
         elif kind == "camera" and self._camera is not None:
             self.toast("error", f"Камера: {text}")
             self.stopCamera()
+        elif kind == "screen_audio":
+            self.toast("warning", text)
         self.callChanged.emit()
 
     def _native_voice(self) -> bool:

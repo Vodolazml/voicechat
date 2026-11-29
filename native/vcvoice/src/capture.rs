@@ -28,6 +28,10 @@ pub struct ShareSpec {
     pub bitrate: u64,
     /// "" picks the card's encoder when there is one, "SOFTWARE" keeps the processor.
     pub encoder: String,
+    /// Send the computer's sound with the picture.
+    pub audio: bool,
+    /// The app's process: its sound (voices, VoiceChat's own sounds) is left out of the share.
+    pub app_pid: u32,
 }
 
 /// Counters the share's statistics read once a second.

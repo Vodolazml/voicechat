@@ -1001,14 +1001,17 @@ fn open_streams(shared: &Arc<Shared>) -> Result<Streams, String> {
                             let (l, r) = p.next_sample();
                             let (l, r) = ((l / I16_MAX).clamp(-1.0, 1.0), (r / I16_MAX).clamp(-1.0, 1.0));
                             let mid: $t = cpal::Sample::from_sample(0.5 * (l + r));
+                            let silent: $t = cpal::Sample::from_sample(0.0f32);
                             for ch in 0..out_channels {
-                                // Left and right on the first two channels; a mono device, or the other
-                                // speakers of a surround set, get the middle as before.
+                                // Left and right on the front pair only; a mono device gets the middle. The
+                                // same voice on all 8 channels of a 7.1 headset (Logitech G733) went through
+                                // its surround virtualiser from every side and sounded "from a barrel"
+                                // (2026-12-04).
                                 data[i * out_channels + ch] = match (out_channels, ch) {
                                     (1, _) => mid,
                                     (_, 0) => cpal::Sample::from_sample(l),
                                     (_, 1) => cpal::Sample::from_sample(r),
-                                    _ => mid,
+                                    _ => silent,
                                 };
                             }
                         }

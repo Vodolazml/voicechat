@@ -132,6 +132,13 @@ def _parse_time(value: str) -> datetime:
     return moment.astimezone()
 
 
+def _group_flags(previous: dict | None, author_id: int, day: str, ts: float) -> tuple[bool, bool]:
+    """(grouped under the message before, show a day line above) for a chat row."""
+    grouped = bool(previous and previous["authorId"] == author_id and not previous["deleted"]
+                   and previous["day"] == day and ts - previous["_ts"] < 300)
+    return grouped, not previous or previous["day"] != day
+
+
 def _day_title(moment: datetime) -> str:
     today = datetime.now().astimezone().date()
     delta = (today - moment.date()).days
@@ -2003,15 +2010,14 @@ class Backend(QObject):
             moment = _parse_time(message["created_at"])
             body_html, mentioned = render_message(message["body"], username)
             day = _day_title(moment)
-            grouped = bool(previous and previous["authorId"] == message["author_id"] and not previous["deleted"]
-                           and previous["day"] == day and moment.timestamp() - previous["_ts"] < 300)
+            grouped, show_day = _group_flags(previous, message["author_id"], day, moment.timestamp())
             author = self._name(message["author_id"], message["author_name"])
             row = {
                 "id": message["id"], "authorId": message["author_id"], "author": author,
                 "authorReal": message["author_name"],
                 "initials": initials(author), "color": avatar_color(message["author_id"]),
                 "html": body_html, "raw": message["body"], "time": moment.strftime("%H:%M"), "day": day,
-                "showDay": not previous or previous["day"] != day, "edited": bool(message.get("edited_at")),
+                "showDay": show_day, "edited": bool(message.get("edited_at")),
                 "deleted": bool(message.get("deleted")), "mine": message["author_id"] == my_id,
                 "mention": mentioned or my_id in message.get("mentions", []), "grouped": grouped,
                 "avatar": self._avatar_url(message["author_id"]),
@@ -2277,13 +2283,29 @@ class Backend(QObject):
             tidy()
             self._set_transfer(-1)
             for local in placeholders:
-                self.messages.remove(local)
+                self._remove_message(local)
             self.toast("error", f"Файл не отправлен: {exc}")
         self._bg(work, done, failed)
 
     def _replace_local(self, local_id: int, message: dict) -> None:
-        self.messages.remove(local_id)
+        self._remove_message(local_id)
         self._on_message(message)
+
+    def _remove_message(self, key: int) -> None:
+        """Removes a row and fixes the one after it: the server's copy of our message often arrives before the
+        upload returns, right under our "sending" row, so it was grouped with that row; once the row went, it
+        hung under the previous author's name (2026-12-04: Серега's file showed under Evgen's message)."""
+        index = self.messages.index_of(key)
+        if index < 0:
+            return
+        self.messages.remove(key)
+        rows = self.messages.rows
+        if index < len(rows):
+            row = rows[index]
+            grouped, show_day = _group_flags(rows[index - 1] if index > 0 else None, row["authorId"], row["day"],
+                                             row["_ts"])
+            if (grouped, show_day) != (row["grouped"], row["showDay"]):
+                self.messages.update(row["id"], grouped=grouped, showDay=show_day)
 
     def _image_preview(self, attachment: dict) -> str:
         """A picture in the chat shows itself: file:// URL of the cached copy, or "" while it is fetched

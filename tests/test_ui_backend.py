@@ -441,3 +441,31 @@ def test_background_app_skips_cosmetic_updates_and_catches_up_when_active(qt_app
     stub._speaker_seen[2] = _time.monotonic() - 1
     Backend._on_speakers(stub, {3})
     assert stub._speakers == {3} and rebuilt == [True, True, True]
+
+
+def test_own_file_stays_under_own_name_when_the_server_copy_comes_first(qt_app):
+    # 2026-12-04: the server's copy of our message arrived (websocket) before the upload returned, right under
+    # our "sending" row, so it was grouped with it; when that row went, our file hung under Evgen's name.
+    from types import SimpleNamespace
+
+    from app.client.ui.models import ListModel
+
+    fake = SimpleNamespace(_me={"id": 7, "username": "sereg"}, _nicknames={}, _avatar_url=lambda uid: "",
+                           _image_preview=lambda attachment: "",
+                           messages=ListModel(["id", "authorId", "author", "grouped", "showDay"]))
+    fake._name = lambda uid, real: backend_module.Backend._name(fake, uid, real)
+    decorate = lambda raw, previous: backend_module.Backend._decorate(fake, raw, previous)  # noqa: E731
+
+    def message(mid, author, name, when):
+        return {"id": mid, "channel_id": 4, "author_id": author, "author_name": name, "body": "",
+                "created_at": when, "mentions": [], "attachment": None}
+
+    fake.messages.append(decorate([message(1, 4, "Evgen", "2026-11-29T17:59:00+00:00")], None)[0])
+    placeholder = decorate([message(-1, 7, "sereg", "2026-12-04T20:22:00+00:00")], fake.messages.rows[-1])[0]
+    fake.messages.append(placeholder)
+    real = decorate([message(2, 7, "sereg", "2026-12-04T20:22:01+00:00")], fake.messages.rows[-1])[0]
+    assert real["grouped"]  # under our own "sending" row, as it should while that is there
+    fake.messages.append(real)
+    backend_module.Backend._remove_message(fake, -1)
+    row = fake.messages.find(2)
+    assert not row["grouped"] and row["showDay"], "our file got its own name and day line back"
